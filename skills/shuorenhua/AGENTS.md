@@ -1,22 +1,22 @@
-# 仓库说明
+# 说人话 · 仓库协作说明
 
-## 语言
+中文优先。写文档时沿用 [README](README.md) 的口气，直接说改了什么，举个读者能照着用的例子。项目术语和语感样本见 [.shuorenhua.md](.shuorenhua.md)。
 
-- 本仓库中文优先。标题、摘要、建议、线程名、面向用户的解释默认用简体中文，除非源材料明显是英文语境。
-- 代码、文件路径、命令名、API 名和约定俗成的技术术语保持原文；翻译反而降低清晰度的不翻。
+## 改哪里
 
-## 风格
+- 完整版的入口是 [skills/shuorenhua/SKILL.md](skills/shuorenhua/SKILL.md)。相关规则和例子放在同目录的 `references/`。根目录不要放 `SKILL.md`，否则 `npx skills` 会把整个开发仓库装进去。
+- [mini](dist/shuorenhua-mini.md) 供单独粘贴使用。[演武场](docs/index.html) 内嵌了 mini，更新精简版时同步这份副本。
+- 评测用例和历次结果放在 `evals/`，脚本放在 `automation/`。改规则前先看[相关用例](evals/run-eval.md)，旧版结果原样保留。
+- 规划、原始输出和过程笔记只放在 Git 忽略的 `tasks/` 下，按用途分到 `current/`、`archive/`、`external-inputs/`。
 
-- 跟随仓库现有文风：直接、具体、低套路，不带翻译腔。
-- 中英混排内容以中文为框架，只保留必要的英文术语。
+## 提交与发布
 
-## 布局
+- 提交前在仓库根目录运行 `python3 automation/check_repo.py`。改了脚本，再按[贡献指南](CONTRIBUTING.md)跑两组单测。说明实际测了什么，区分单测、定向复查和完整模型评测。
+- 只提交与本次任务相关的文件。以仓库所有者名义提交，不加 `Co-Authored-By` 等 AI 署名行。
+- 手动同步完整版时，按 [runtime-files.json](runtime-files.json) 的 `files` 清单复制，保留目录结构并核对相对引用。mini 和演武场单独发布。
 
-- `SKILL.md` 是 skill 入口；`evals/` 放评测用例；`automation/` 放评测与自动化脚本。
-- `tasks/` 是 gitignored 工作区（`current/` 进行中、`archive/` 已完成、`external-inputs/` 外部收集材料）。规划和过程文档只进这里，永不进提交历史。
+## 本机安装
 
-## 协作
+改仓库不会自动更新本机安装。先对比 `skills/shuorenhua/` 和 `~/.codex/skills/shuorenhua/`，核对本地精简或定制后再同步。
 
-- 提交一律以仓库所有者名义，不加 AI 署名行（不写 `Co-Authored-By`），这是既定约定。
-- 文档类工作直接做；功能类工作的常规流程是把自包含的规格写进 `tasks/current/`，交给更便宜的模型执行。
-- 已安装的 Claude Code skill `~/.claude/skills/shuorenhua` 是指向本仓库的软链：在这里改 `SKILL.md` 会立即改变线上 skill，升级走 `git pull`——永远不要往 skills 目录拷贝文件。
+本机的 `~/.agents/skills/shuorenhua` 和 `~/.claude/skills/shuorenhua` 都指向这份 Codex 安装。不要把整个仓库链接到 skills 扫描目录，否则 `tasks/` 里的历史快照也可能被加载为同名 skill。
