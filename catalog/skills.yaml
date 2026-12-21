@@ -654,6 +654,24 @@ skills:
     license: MIT
     sync: true
     status: active
+  - id: seedance-video
+    name: seedance-video
+    summary: 按文本或首尾参考图生成短视频，支持按任务 ID 查回结果。生成按用量计费。
+    role: creation
+    platforms:
+      - generic
+    content_types:
+      - video
+    formats: []
+    source:
+      type: git
+      repo: https://github.com/AceDataCloud/Skills
+      path: skills/seedance-video
+      ref: main
+      pinned_commit: e7c79bfe129fbef0b78e416d93fb372ffb8811ca
+    license: Apache-2.0
+    sync: false
+    status: active
   - id: shuorenhua
     name: shuorenhua
     summary: 中英文成稿去 AI 味与模板腔，按 chat、docs、公开写作等场景分级改写，保留事实、术语与责任主体。

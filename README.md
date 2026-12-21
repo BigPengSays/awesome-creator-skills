@@ -4,7 +4,7 @@
 
 <p align="center">
 <a href="https://github.com/BigPengSays"><img alt="BigPengSays" src="https://img.shields.io/badge/Made%20by%20BigPengSays-000?logoColor=fff" /></a>
-<a href="https://github.com/BigPengSays/awesome-creator-skills"><img alt="Skills" src="https://img.shields.io/badge/skills-43-2ea043?logoColor=fff" /></a>
+<a href="https://github.com/BigPengSays/awesome-creator-skills"><img alt="Skills" src="https://img.shields.io/badge/skills-44-2ea043?logoColor=fff" /></a>
 <a href="https://github.com/BigPengSays/awesome-creator-skills/blob/main/LICENSE"><img alt="License" src="https://img.shields.io/github/license/BigPengSays/awesome-creator-skills?color=blue" /></a>
 </p>
 
@@ -16,7 +16,7 @@
 
 - **平台覆盖：** 微信公众号 · 小红书 · YouTube · X (Twitter) · LinkedIn · 哔哩哔哩
 - **内容形态：** 文章 · 图片 · 图文 · 视频 · 幻灯片 · 漫画 · 信息图
-- **当前收录：** **43** 个精选 skill，[持续更新中](CONTRIBUTING.md)
+- **当前收录：** **44** 个精选 skill，[持续更新中](CONTRIBUTING.md)
 
 ## 快速开始
 
@@ -116,6 +116,7 @@ npx skills add BigPengSays/awesome-creator-skills --skill <skill-id>
 - [gc-minimal-zine-poster-v0-3](https://github.com/LiamGvchi/gc-minimal-zine-poster) [![GitHub Stars](https://badgen.net/github/stars/LiamGvchi/gc-minimal-zine-poster)](https://github.com/LiamGvchi/gc-minimal-zine-poster) — 把主题、文章或照片做成纸感极简 zine 海报：大留白、小编辑拼贴焦点、实验字体与单一色强调，可成图也可提炼可复用风格规则。
 - [photo-abstract-editorial](https://github.com/ZzzLc0405/photo-abstract-editorial) [![GitHub Stars](https://badgen.net/github/stars/ZzzLc0405/photo-abstract-editorial)](https://github.com/ZzzLc0405/photo-abstract-editorial) — 把上传照片做成竖向编辑作品：保留原图区域，下方生成由原图关系推导的极简抽象记忆面板与诗意英文标题。
 - [make-paper-collage-video](https://github.com/cyberlesterr/paper-collage-video/tree/main/skills/make-paper-collage-video) [![GitHub Stars](https://badgen.net/github/stars/cyberlesterr/paper-collage-video)](https://github.com/cyberlesterr/paper-collage-video) — 基于 Remotion 制作可编辑纸片分层故事/漫画/说明视频，含故事板、旁白同步、渲染与技术验收。
+- [seedance-video](https://github.com/AceDataCloud/Skills/tree/main/skills/seedance-video) [![GitHub Stars](https://badgen.net/github/stars/AceDataCloud/Skills)](https://github.com/AceDataCloud/Skills) — 按文本或首尾参考图生成短视频，支持按任务 ID 查回结果。生成按用量计费。
 - [tait-crt-interface-skill](https://github.com/TaiT-tt/tait-crt-interface-skill) [![GitHub Stars](https://badgen.net/github/stars/TaiT-tt/tait-crt-interface-skill)](https://github.com/TaiT-tt/tait-crt-interface-skill) — 把人像、群像或主题描述重绘成 80 年代 CRT 电脑界面风复古位图插画，支持调色板与比例两阶段 intake。
 - [xianxia-visual-director](https://github.com/liyue-aigc/xianxia-visual-director/tree/main/xianxia-visual-director) [![GitHub Stars](https://badgen.net/github/stars/liyue-aigc/xianxia-visual-director)](https://github.com/liyue-aigc/xianxia-visual-director) — 在统一东方仙侠视觉规范下，生成、优化与诊断电影级场景生图提示词，支持多种画幅与风格变体。
 ## 按创作类型
@@ -163,6 +164,7 @@ npx skills add BigPengSays/awesome-creator-skills --skill <skill-id>
 - [baoyu-youtube-transcript](https://github.com/JimLiu/baoyu-skills/tree/main/skills/baoyu-youtube-transcript) [![GitHub Stars](https://badgen.net/github/stars/JimLiu/baoyu-skills)](https://github.com/JimLiu/baoyu-skills) — 按链接或视频 ID 下载多语言字幕与封面，支持翻译、章节与说话人识别，并缓存原文方便反复排版。
 - [story-to-handdrawn-video](https://github.com/gnipbao/story-to-handdrawn-video/tree/main/skill-package/story-to-handdrawn-video) [![GitHub Stars](https://badgen.net/github/stars/gnipbao/story-to-handdrawn-video)](https://github.com/gnipbao/story-to-handdrawn-video) — 把中文故事或本地图片序列转成手绘 Remotion 无声视频，内置 20 种手绘风格，支持预览与渲染。
 - [make-paper-collage-video](https://github.com/cyberlesterr/paper-collage-video/tree/main/skills/make-paper-collage-video) [![GitHub Stars](https://badgen.net/github/stars/cyberlesterr/paper-collage-video)](https://github.com/cyberlesterr/paper-collage-video) — 基于 Remotion 制作可编辑纸片分层故事/漫画/说明视频，含故事板、旁白同步、渲染与技术验收。
+- [seedance-video](https://github.com/AceDataCloud/Skills/tree/main/skills/seedance-video) [![GitHub Stars](https://badgen.net/github/stars/AceDataCloud/Skills)](https://github.com/AceDataCloud/Skills) — 按文本或首尾参考图生成短视频，支持按任务 ID 查回结果。生成按用量计费。
 - [youtube-clipper](https://github.com/op7418/youtube-clipper-skill) [![GitHub Stars](https://badgen.net/github/stars/op7418/youtube-clipper-skill)](https://github.com/op7418/youtube-clipper-skill) — 下载 YouTube 视频与字幕，用 AI 切出精细章节；选定片段后自动剪辑并烧录中英双语字幕，同时生成总结文案。
 
 #### 幻灯片
