@@ -4,14 +4,17 @@ const PLATFORM_URLS = {
   douyin: 'https://creator.douyin.com/creator-micro/content/upload',
   bilibili: 'https://member.bilibili.com/platform/upload/video/frame?spm_id_from=333.1007.top_bar.upload',
   wechat_channels: 'https://channels.weixin.qq.com/platform/post/create',
+  youtube: 'https://studio.youtube.com/',
 };
 const PLATFORM_HOSTS = {
   xiaohongshu: /creator\.xiaohongshu\.com/,
   douyin: /creator\.douyin\.com/,
   bilibili: /member\.bilibili\.com/,
   wechat_channels: /channels\.weixin\.qq\.com/,
+  youtube: /studio\.youtube\.com|accounts\.google\.com/,
 };
 const FINAL_TEXT = /^(发布|发布笔记|发表|立即投稿)$/;
+const YOUTUBE_FINAL_TEXT = /^(保存|发布|安排时间|Save|Publish|Schedule)$/i;
 const FINAL_GUARD_KEY = '__VIDEO_PUBLISHER_FINAL_GUARD__';
 let activeTaskSpace = null;
 let taskSpaceRecovery = null;
@@ -37,32 +40,81 @@ function failedGate(evidence = {}, extra = {}) {
   return { ok: false, evidence, ...extra };
 }
 
+async function resolveRequestedProfileId() {
+  const requested = String(typeof profileId !== 'undefined' ? profileId : '').trim();
+  if (!requested) return '';
+  if (typeof profiles !== 'function') {
+    throw new Error(`Ego Lite runtime does not expose profiles() for requested profile: ${requested}`);
+  }
+  const available = await profiles();
+  const match = (available || []).find(item => item?.id === requested || item?.name === requested);
+  if (!match?.id) {
+    const names = (available || []).map(item => `${item?.id}(${item?.name})`).join(', ');
+    throw new Error(`Requested Ego Lite profile not found: ${requested}; available: ${names || 'none'}`);
+  }
+  return match.id;
+}
+
+async function openSpaceInProfile(targetName, resolvedProfileId) {
+  if (!resolvedProfileId) return await useOrCreateTaskSpace(targetName);
+  const created = await taskSpace(targetName, { profileId: resolvedProfileId });
+  const space = await useOrCreateTaskSpace(created.spaceId);
+  if (space?.profileId && space.profileId !== resolvedProfileId) {
+    throw new Error(`Created Ego Lite task space ${created.spaceId} bound to wrong profile ${space.profileId}; expected ${resolvedProfileId}`);
+  }
+  return space;
+}
+
 async function selectTaskSpace() {
   const raw = String(taskSpaceRef || '').trim();
   const ref = raw && /^\d+$/.test(raw) ? Number(raw) : (raw || taskName);
+  const resolvedProfileId = await resolveRequestedProfileId();
   try {
-    activeTaskSpace = await useOrCreateTaskSpace(ref);
-    const identityMismatch = typeof ref === 'number'
+    activeTaskSpace = typeof ref === 'number'
+      ? await useOrCreateTaskSpace(ref)
+      : (resolvedProfileId ? await openSpaceInProfile(ref, resolvedProfileId) : await useOrCreateTaskSpace(ref));
+    const nameMismatch = typeof ref === 'number'
       && Boolean(taskName)
       && Boolean(activeTaskSpace?.name)
       && activeTaskSpace.name !== taskName;
+    const profileMismatch = Boolean(resolvedProfileId)
+      && Boolean(activeTaskSpace?.profileId)
+      && activeTaskSpace.profileId !== resolvedProfileId;
+    const identityMismatch = nameMismatch || profileMismatch;
     if (identityMismatch) {
       const conflictingTaskSpace = activeTaskSpace;
-      activeTaskSpace = await useOrCreateTaskSpace(taskName);
-      taskSpaceRecovery = {
-        recreated: true,
-        reason: 'task_space_identity_mismatch',
-        previousTaskSpaceId: ref,
-        previousTaskSpaceName: conflictingTaskSpace.name,
-        taskSpaceId: activeTaskSpace?.id ?? null,
-        taskSpaceName: activeTaskSpace?.name || taskName,
-      };
+      if (resolvedProfileId) {
+        activeTaskSpace = await openSpaceInProfile(taskName, resolvedProfileId);
+      } else {
+        activeTaskSpace = await useOrCreateTaskSpace(taskName);
+      }
+      taskSpaceRecovery = profileMismatch
+        ? {
+          recreated: true,
+          reason: 'task_space_profile_mismatch',
+          previousTaskSpaceId: ref,
+          previousTaskSpaceName: conflictingTaskSpace.name,
+          previousProfileId: conflictingTaskSpace.profileId ?? null,
+          taskSpaceId: activeTaskSpace?.id ?? null,
+          taskSpaceName: activeTaskSpace?.name || taskName,
+          profileId: activeTaskSpace?.profileId ?? (resolvedProfileId || null),
+        }
+        : {
+          recreated: true,
+          reason: 'task_space_identity_mismatch',
+          previousTaskSpaceId: ref,
+          previousTaskSpaceName: conflictingTaskSpace.name,
+          taskSpaceId: activeTaskSpace?.id ?? null,
+          taskSpaceName: activeTaskSpace?.name || taskName,
+        };
     }
   } catch (error) {
     const missingRecordedSpace = typeof ref === 'number' && /task space not found/i.test(String(error?.message || error));
     if (!missingRecordedSpace) throw error;
-    activeTaskSpace = await useOrCreateTaskSpace(taskName);
-    taskSpaceRecovery = { recreated: true, reason: 'task_space_not_found', previousTaskSpaceId: ref, taskSpaceId: activeTaskSpace?.id ?? null, taskSpaceName: activeTaskSpace?.name || taskName };
+    activeTaskSpace = resolvedProfileId
+      ? await openSpaceInProfile(taskName, resolvedProfileId)
+      : await useOrCreateTaskSpace(taskName);
+    taskSpaceRecovery = { recreated: true, reason: 'task_space_not_found', previousTaskSpaceId: ref, taskSpaceId: activeTaskSpace?.id ?? null, taskSpaceName: activeTaskSpace?.name || taskName, profileId: activeTaskSpace?.profileId ?? (resolvedProfileId || null) };
   }
   return activeTaskSpace;
 }
@@ -87,6 +139,7 @@ async function selectPlatformTab() {
 }
 
 async function armFinalPublishGuard() {
+  const activeFinalText = platform === 'youtube' ? YOUTUBE_FINAL_TEXT : FINAL_TEXT;
   return await js(String.raw`((key, finalSource, finalFlags) => {
     const existing = window[key]
     if (existing?.armed === true && existing.version === 1) {
@@ -95,6 +148,12 @@ async function armFinalPublishGuard() {
     const finalText = new RegExp(finalSource, finalFlags)
     const compact = value => String(value || '').replace(/\s+/g, ' ').trim()
     const state = { armed: true, version: 1, armedAt: new Date().toISOString(), blockedAttempts: [] }
+    state.releaseForConfirmedPublish = () => {
+      if (!state.armed || state.blockedAttempts.length) return { ok: false, reason: 'guard not clean and armed' }
+      state.armed = false
+      state.releasedAt = new Date().toISOString()
+      return { ok: true, releasedAt: state.releasedAt }
+    }
     const buttonLabel = element => {
       if (!(element instanceof Element)) return ''
       const buttonish = element.matches('button, input[type="submit"], [role="button"], .d-button, .bcc-button')
@@ -102,6 +161,7 @@ async function armFinalPublishGuard() {
       return compact(element.value || element.getAttribute('aria-label') || element.innerText || element.textContent || '')
     }
     const guard = event => {
+      if (!state.armed) return
       const candidates = [event.submitter, ...(typeof event.composedPath === 'function' ? event.composedPath() : []), event.target]
       const match = candidates.map(element => ({ element, label: buttonLabel(element) })).find(item => finalText.test(item.label))
       if (!match) return
@@ -113,7 +173,7 @@ async function armFinalPublishGuard() {
     document.addEventListener('submit', guard, true)
     window[key] = state
     return { ok: true, armed: true, version: state.version, armedAt: state.armedAt, blockedAttempts: 0 }
-  })(${JSON.stringify(FINAL_GUARD_KEY)}, ${JSON.stringify(FINAL_TEXT.source)}, ${JSON.stringify(FINAL_TEXT.flags)})`);
+  })(${JSON.stringify(FINAL_GUARD_KEY)}, ${JSON.stringify(activeFinalText.source)}, ${JSON.stringify(activeFinalText.flags)})`);
 }
 
 async function inspectFinalPublishGuard() {
@@ -137,10 +197,12 @@ function checkpointReceipts(receipts) {
     writtenAt: new Date().toISOString(),
     receipts,
   };
-  fs.mkdirSync(path.dirname(receiptCheckpointPath), { recursive: true });
+  fs.mkdirSync(path.dirname(receiptCheckpointPath), { recursive: true, mode: 0o700 });
+  fs.chmodSync(path.dirname(receiptCheckpointPath), 0o700);
   const temp = `${receiptCheckpointPath}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify(payload, null, 2) + '\n');
+  fs.writeFileSync(temp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(temp, receiptCheckpointPath);
+  fs.chmodSync(receiptCheckpointPath, 0o600);
   return { ok: true, path: receiptCheckpointPath, writtenAt: payload.writtenAt };
 }
 
@@ -243,6 +305,8 @@ async function emitObservation(observation) {
     phase,
     taskSpaceId: activeTaskSpace?.id ?? null,
     taskSpace: activeTaskSpace?.name || taskName,
+    profileId: activeTaskSpace?.profileId ?? null,
+    profileName: activeTaskSpace?.profileName ?? null,
     taskSpaceRecovery,
     observedAt: new Date().toISOString(),
     finalPublishClicked: false,

@@ -3,7 +3,7 @@
 Generate oil-cover Xiaohongshu and Bilibili covers with Zenmux.
 
 The script reads the oil-cover reference rules, asks Gemini to select/plan a
-cover, then calls gpt-image-2 to generate the final cover images.
+cover, then calls the configured image model to generate the final cover images.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -52,8 +53,8 @@ def _resolve_skill_dir() -> Path:
 SKILL_DIR = _resolve_skill_dir()
 DEFAULT_RULES_FILE = SKILL_DIR / "references" / "cover-rules.md"
 DEFAULT_API_BASE = "https://zenmux.ai/api/v1"
-DEFAULT_ANALYSIS_MODEL = "google/gemini-3.5-flash"
-DEFAULT_IMAGE_MODEL = "openai/gpt-image-2"
+DEFAULT_ANALYSIS_MODEL = "google/gemini-3.8-flash"
+DEFAULT_IMAGE_MODEL = "openai/gpt-image-2.5-flare"
 
 USER_CONFIG_FILE = Path(
     os.environ.get("OIL_COVER_CONFIG", str(Path.home() / ".oil-cover" / "config.json"))
@@ -97,28 +98,30 @@ CREATOR_PORTRAIT_LAYOUTS = {
         "width_ratio": 0.55,
         "top_ratio": 0.58,
         "right_ratio": -0.06,
-        "safe_area": "x=48%-100%, y=56%-100%",
     },
     "4x3": {
         "width_ratio": 0.38,
         "top_ratio": 0.40,
         "right_ratio": -0.03,
-        "safe_area": "x=60%-100%, y=37%-100%",
     },
     "16x9": {
         "width_ratio": 0.32,
         "top_ratio": 0.40,
         "right_ratio": 0.02,
-        "safe_area": "x=62%-100%, y=37%-100%",
     },
 }
 RETRYABLE_HTTP_CODES = {408, 429, 500, 502, 503, 504}
 AUTO_PRODUCT_LOGOS = [
+    (r"\boil[-\s]?ui(?:\s+pro)?\b|Oil UI", "oil-ui.png"),
+    (r"\boil[-\s]?studio\b|Oil Studio", "oil-studio.png"),
+    (r"\b(?:feishu|lark)(?:\s+cli)?\b|飞书(?:\s*CLI)?", "feishu.png"),
     (r"\bkimi(?:\s+k3)?\b|月之暗面|Moonshot(?:\s*AI)?", "kimi.png"),
     (r"\bclaude\s+code\b|Claude Code|ClaudeCode|claude-code", "claude-code.png"),
     (r"\bcodex\b|Codex|代码智能体|Coding Agent", "codex-openai.png"),
     (r"\bchatgpt\b|ChatGPT|\bopenai\b|OpenAI", "openai.png"),
+    (r"\bnano[-\s]?banana(?:\s*(?:pro|\d+(?:\.\d+)?))?\b|Nano Banana", "nano-banana.png"),
     (r"\bgemini\b|Gemini", "gemini.png"),
+    (r"\bgrok(?:\s*\d+(?:\.\d+)?)?\b|Grok|xAI", "grok.png"),
     (r"\banthropic\b|Anthropic", "anthropic.png"),
     (r"\bclaude\b|Claude", "claude.png"),
     (r"\bcursor\b|Cursor", "cursor.png"),
@@ -129,7 +132,64 @@ AUTO_PRODUCT_LOGOS = [
     (r"\bqoder\b|Qoder", "qoder.png"),
     (r"\bqwen\b|Qwen|通义千问|千问|通义", "qwen.png"),
     (r"\blongcat(?:[-\s]?2(?:\.0)?)?\b|LongCat|Long Cat|美团龙猫", "longcat.png"),
+    (r"\bzion\b|函子\s*Zion|函子Zion|Functorz", "zion.png"),
+    (r"\bminimax(?:\s*m\d+(?:\.\d+)?)?\b|MiniMax", "minimax.png"),
 ]
+LOGO_BRAND_ALIASES: dict[str, tuple[str, ...]] = {
+    "codexopenai": ("codex", "openai"),
+    "egolite": ("egobrowser",),
+    "feishu": ("飞书", "lark"),
+    "githubcopilot": ("copilot",),
+    "iquestresearch": ("iquest",),
+    "kimi": ("月之暗面", "moonshot"),
+    "longcat": ("美团龙猫", "龙猫"),
+    "qwen": ("通义千问", "千问", "通义"),
+    "zaiglm": ("glm", "zai"),
+    "zion": ("函子", "functorz"),
+}
+
+
+def _normalize_brand_token(value: str) -> str:
+    return re.sub(r"[\s\-_.]+", "", str(value or "")).lower()
+
+
+def _logo_brand_stems(logos: list[dict[str, str]]) -> list[str]:
+    stems: list[str] = []
+    for item in logos or []:
+        candidates: list[str] = []
+        raw_path = str(item.get("path", "")).strip()
+        if raw_path:
+            candidates.append(Path(raw_path).stem)
+        raw_label = str(item.get("label", "")).strip()
+        if raw_label:
+            candidates.append(raw_label)
+        for candidate in candidates:
+            cleaned = re.sub(r"^logo_\d+_", "", candidate, flags=re.I).strip()
+            if cleaned and cleaned not in stems:
+                stems.append(cleaned)
+    return stems
+
+
+def title_contains_logo_brand(title: str, logos: list[dict[str, str]]) -> bool:
+    """Return True when the cover title already contains a brand represented by a supplied logo."""
+    raw_title = str(title or "").strip()
+    norm_title = _normalize_brand_token(raw_title)
+    if not norm_title or not logos:
+        return False
+    for stem in _logo_brand_stems(logos):
+        norm_stem = _normalize_brand_token(stem)
+        if not norm_stem:
+            continue
+        if len(norm_stem) == 1:
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(norm_stem)}(?![A-Za-z0-9])", raw_title, flags=re.I):
+                return True
+        elif norm_stem in norm_title:
+            return True
+        for alias in LOGO_BRAND_ALIASES.get(norm_stem, ()):
+            norm_alias = _normalize_brand_token(alias)
+            if norm_alias and norm_alias in norm_title:
+                return True
+    return False
 
 
 def retry_delay(attempt: int) -> float:
@@ -194,7 +254,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--api-base", default=DEFAULT_API_BASE)
     parser.add_argument("--analysis-model", default=DEFAULT_ANALYSIS_MODEL)
     parser.add_argument("--image-model", default=DEFAULT_IMAGE_MODEL)
-    parser.add_argument("--api-key", default="", help="Optional API key. Prefer ZENMUX_API_KEY.")
+    parser.add_argument("--api-key", default="", help="已停用明文参数，请使用可信运行环境或外部凭据文件")
     parser.add_argument(
         "--api-key-file",
         type=Path,
@@ -242,9 +302,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--aspect",
-        choices=("all", "both", "3x4", "4x3", "16x9"),
         default="all",
-        help="Which cover aspect to generate. Default: all three in parallel. Legacy 'both' keeps 3x4 + 4x3.",
+        help="Which cover aspect(s) to generate: all, both (3x4+4x3), 3x4, 4x3, 16x9, or comma-separated like 3x4,4x3 / 4x3,16x9.",
+    )
+    parser.add_argument(
+        "--cover-state-file",
+        type=Path,
+        default=None,
+        help="Optional JSON state file updated atomically as each aspect finishes generating or fails.",
     )
     parser.add_argument(
         "--allow-subtitle",
@@ -263,7 +328,9 @@ def parse_args() -> argparse.Namespace:
         help="Prepare local files and prompts for the analysis call, but do not call any API.",
     )
     parser.add_argument("--timeout", type=int, default=180)
-    return parser.parse_args()
+    args = parser.parse_args()
+    parse_aspect_spec(args.aspect)
+    return args
 
 
 def fail(message: str) -> None:
@@ -294,12 +361,14 @@ def read_text(path: Path | None, limit: int = 60000) -> str:
 
 
 def api_key_from_args(args: argparse.Namespace) -> str:
-    key = args.api_key or os.environ.get("ZENMUX_API_KEY", "")
+    if args.api_key:
+        raise ValueError("--api-key 已停用；请从可信运行环境提供 ZENMUX_API_KEY，勿在命令中传密钥")
+    key = os.environ.get("ZENMUX_API_KEY", "")
     if not key and args.api_key_file and args.api_key_file.exists():
         key = args.api_key_file.read_text(encoding="utf-8").strip()
     if not key and not args.dry_run:
         fail(
-            f"ZENMUX_API_KEY is not set. Export it, put it in {DEFAULT_API_KEY_FILE}, or pass --dry-run."
+            "API Key 未配置。请按 references/api-key-setup.md 使用本机页面并通过 run 入口执行，或用 --dry-run 检查本地计划。"
         )
     return key
 
@@ -347,6 +416,11 @@ def unique_times(values: list[float]) -> list[float]:
     return output
 
 
+def _run_ffmpeg_fast(tail_args: list[str], *, threads: int = 0) -> subprocess.CompletedProcess[str]:
+    # Software multi-threaded decode avoids GPU->CPU readback overhead when CPU `-vf scale` filters follow.
+    return run(["ffmpeg", "-y", "-threads", str(threads), *tail_args])
+
+
 def extract_video_frames(args: argparse.Namespace, run_dir: Path) -> list[dict[str, str]]:
     video = args.video
     if not video or not video.exists():
@@ -359,23 +433,31 @@ def extract_video_frames(args: argparse.Namespace, run_dir: Path) -> list[dict[s
     for stale in frames_dir.glob("*.jpg"):
         stale.unlink()
     duration = ffprobe_duration(video)
-    frames: list[dict[str, str]] = []
 
     # No forced first_frame: the local prefilter already scans the opening seconds, and a
     # forced t=0 frame is almost always a title/intro card that just pollutes the candidate set.
-    for idx, timestamp in enumerate(resolve_candidate_timestamps(args, run_dir, duration), start=1):
+    timestamps = resolve_candidate_timestamps(args, run_dir, duration)
+    if not timestamps:
+        return []
+
+    def _extract_one(item: tuple[int, float]) -> tuple[int, dict[str, str]]:
+        idx, timestamp = item
         out = frames_dir / f"candidate_{idx:02d}_{timestamp:06.2f}s.jpg"
         extract_frame(video, timestamp, out, args.max_frame_width)
-        frames.append({"label": f"candidate_{idx:02d}", "path": str(out), "timestamp": f"{timestamp:.2f}"})
+        return idx, {"label": f"candidate_{idx:02d}", "path": str(out), "timestamp": f"{timestamp:.2f}"}
 
-    return frames
+    workers = min(8, len(timestamps))
+    if workers <= 1:
+        return [_extract_one((1, timestamps[0]))[1]]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+        extracted = list(executor.map(_extract_one, enumerate(timestamps, start=1)))
+    extracted.sort(key=lambda pair: pair[0])
+    return [entry for _, entry in extracted]
 
 
-def extract_frame(video: Path, timestamp: float, output: Path, max_width: int) -> None:
-    run(
+def extract_frame(video: Path, timestamp: float, output: Path, max_width: int, *, threads: int = 2) -> None:
+    _run_ffmpeg_fast(
         [
-            "ffmpeg",
-            "-y",
             "-ss",
             f"{timestamp:.3f}",
             "-i",
@@ -387,7 +469,8 @@ def extract_frame(video: Path, timestamp: float, output: Path, max_width: int) -
             "-q:v",
             "3",
             str(output),
-        ]
+        ],
+        threads=threads,
     )
 
 
@@ -415,10 +498,8 @@ def _scan_video_frames(
     scan_dir.mkdir(parents=True, exist_ok=True)
     for stale in scan_dir.glob("scan_*.jpg"):
         stale.unlink()
-    run(
+    _run_ffmpeg_fast(
         [
-            "ffmpeg",
-            "-y",
             "-i",
             str(args.video),
             "-vf",
@@ -455,15 +536,15 @@ def select_timestamps_local(
     if not files:
         raise RuntimeError("local scan produced no frames")
 
-    scored: list[dict[str, Any]] = []
-    for idx, path in enumerate(files):
+    def _score_one(item: tuple[int, Path]) -> dict[str, Any] | None:
+        idx, path = item
         try:
             with Image.open(path) as im:
                 gray = np.asarray(im.convert("L"), dtype=np.float32)
         except Exception:
-            continue
+            return None
         if gray.shape[0] < 3 or gray.shape[1] < 3:
-            continue
+            return None
         mean = float(gray.mean())
         std = float(gray.std())
         sharp = _laplacian_variance(gray)
@@ -472,9 +553,14 @@ def select_timestamps_local(
             ts = min(ts, duration - 0.05)
         # Hard-reject: near-black, blown-out white, and near-uniform (blank/solid/loading) frames.
         usable = 15.0 <= mean <= 248.0 and std >= 8.0
-        scored.append(
-            {"ts": round(ts, 2), "mean": mean, "std": std, "sharp": sharp, "usable": usable}
-        )
+        return {"ts": round(ts, 2), "mean": mean, "std": std, "sharp": sharp, "usable": usable}
+
+    workers = min(8, os.cpu_count() or 4)
+    if len(files) > 16 and workers > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+            scored = [entry for entry in executor.map(_score_one, enumerate(files)) if entry is not None]
+    else:
+        scored = [entry for entry in (_score_one(pair) for pair in enumerate(files)) if entry is not None]
 
     if not scored:
         raise RuntimeError("local scan scored no frames")
@@ -569,25 +655,27 @@ def infer_auto_logo_paths(args: argparse.Namespace, subtitle_text: str) -> list[
     if args.logo:
         return []
 
-    primary_text = "\n".join(part for part in [args.title, args.topic] if part)
-    fallback_text = subtitle_text[:4000]
+    # 有标题或主题时不从字幕补品牌；主产品缺资产也不能换成次要品牌。
+    search_texts = [text for text in (args.title, args.topic) if text.strip()]
+    if not search_texts:
+        search_texts = [subtitle_text[:4000]]
 
-    matched: list[Path] = []
-    seen: set[str] = set()
-    for text in [primary_text, fallback_text]:
+    for text in search_texts:
         if not text.strip():
             continue
+        matched: list[Path] = []
+        seen: set[str] = set()
         for pattern, filename in AUTO_PRODUCT_LOGOS:
             if filename in seen:
                 continue
             if re.search(pattern, text, flags=re.I):
+                seen.add(filename)
                 path = PRODUCT_LOGO_DIR / filename
                 if path.exists():
                     matched.append(path)
-                    seen.add(filename)
-        if matched:
-            break
-    return matched[:3]
+        if seen:
+            return matched[:3]
+    return []
 
 
 def convert_svg_to_png(src: Path, dst: Path) -> None:
@@ -695,14 +783,12 @@ def creator_portrait_plan(enabled: bool, overlay: dict[str, Any] | None = None) 
             "enabled": False,
             "mode": "none",
             "placement": "none",
-            "reserve_base_area": False,
         }
     return {
         "enabled": True,
         "mode": "local_code_composite",
         "asset": str((overlay or {}).get("path", DEFAULT_CREATOR_PORTRAIT_OVERLAY["path"])),
         "placement": "lower-right, right-edge anchored, bottom-clipped",
-        "reserve_base_area": True,
         "layouts": CREATOR_PORTRAIT_LAYOUTS,
     }
 
@@ -717,11 +803,9 @@ def creator_portrait_prompt_guard(aspect_key: str) -> str:
     )
     return (
         " Local portrait composite guard: keep the generated base entirely person-free. "
-        f"Reserve the bottom-right overlay-safe area {layout['safe_area']}; do not place the title, product "
-        "logo, small labels, or primary evidence there. Continue the background and only noncritical screen "
-        "detail beneath that area; do not draw a portrait, silhouette, placeholder, empty card, webcam bubble, "
+        "Do not draw a portrait, silhouette, placeholder, empty card, webcam bubble, "
         f"avatar, mascot, or character. After generation, deterministic local code will composite {CREATOR_NAME}'s "
-        f"transparent paper-cut portrait at {layout['width_ratio']:.0%} of canvas width, {right_placement}, "
+        f"transparent cutout portrait at {layout['width_ratio']:.0%} of canvas width, {right_placement}, "
         f"top {layout['top_ratio']:.0%}, with natural bottom/right edge clipping."
     )
 
@@ -756,7 +840,7 @@ def composite_creator_portrait(
         merged = Image.alpha_composite(base, layer).convert("RGB")
 
         temp_path = output_path.with_name(f".{output_path.name}.{uuid.uuid4().hex}.tmp.png")
-        merged.save(temp_path, format="PNG", optimize=True)
+        merged.save(temp_path, format="PNG", compress_level=6)
         os.replace(temp_path, output_path)
 
     return {
@@ -812,10 +896,58 @@ def build_analysis_messages(
     portrait_plan = creator_portrait_plan(args.default_creator_portrait, creator_portrait_overlay)
     subtitle_instruction = (
         "A short external subtitle is allowed when it strengthens the cover; keep it clearly smaller "
-        "than the main title and aligned on the same editorial grid."
+        "than the main title and aligned on the same editorial grid. Cover copy must be direct and plain-spoken: "
+        "state at a glance what it is plus how it is, or what to do plus what result — no detours, no teaser/suspense, "
+        "no wordplay, no abstract concepts or metaphors, no hollow template filler (e.g. no '真实项目实测'/'硬核深度实测'/"
+        "'创意新玩法'/'全流程实战'/'保姆级指南' as a subtitle), and no reference-less dangling numbers/fractions. "
+        "A subtitle never rescues a vague main title."
         if args.allow_subtitle
-        else "Do not add an external subtitle; keep the outside cover text limited to the main title and the small product mark."
+        else "Do not add an external subtitle; keep the outside cover text limited to the main title and the small product mark. "
+        "The main title itself must already be direct and plain-spoken at a glance — no detours, teaser, wordplay, "
+        "abstract concepts, metaphors, hollow template filler, or reference-less dangling numbers."
     )
+    has_logos = bool(logos)
+    logo_icon_only = has_logos and title_contains_logo_brand(getattr(args, "title", ""), logos)
+    if has_logos and logo_icon_only:
+        brand_anchor_system = (
+            "place ONLY the clean verified supplied product logo image as a standalone graphic icon (icon-only) "
+            "cleanly above the main title — STRICTLY DO NOT render or repeat the brand or model name text beside, "
+            "next to, or above the logo icon because the main title already contains that brand/model name "
+            "(preserve the supplied logo's exact silhouette and proportions)"
+        )
+        brand_anchor_user = (
+            "paired with ONLY a clean standalone verified product logo icon (icon-only; STRICTLY NO repeated brand "
+            "or model name text beside the logo because the main title already contains that name) cleanly above the title"
+        )
+        brand_anchor_title_rule = (
+            "and place ONLY the clean standalone verified product logo icon (icon-only; STRICTLY NO repeated brand "
+            "or model name text beside the logo since the main title already contains it) cleanly above line 1 aligned to the title grid"
+        )
+    elif has_logos:
+        brand_anchor_system = (
+            "place the verified supplied product logo image + refined small brand name cleanly above the main title "
+            "(preserve the supplied logo's exact silhouette and proportions)"
+        )
+        brand_anchor_user = (
+            "paired with an independent small verified product logo + refined brand name cleanly above the title"
+        )
+        brand_anchor_title_rule = (
+            "and place the verified product logo + refined small brand name cleanly above line 1 aligned to the title grid"
+        )
+    else:
+        brand_anchor_system = (
+            "NO verified logo image is supplied — place ONLY a text-only refined brand wordmark or minimal uppercase "
+            "category kicker above the main title (STRICTLY NO icon, NO symbol, NO emblem, NO badge, NO invented logo mark "
+            "next to or above the text)"
+        )
+        brand_anchor_user = (
+            "paired with a text-only refined brand wordmark or minimal uppercase category kicker cleanly above the title "
+            "(STRICTLY NO icon, NO symbol, NO invented logo mark next to the text)"
+        )
+        brand_anchor_title_rule = (
+            "and place ONLY a text-only refined brand wordmark or minimal uppercase category kicker cleanly above line 1 "
+            "(STRICTLY NO icon, NO symbol, NO invented logo mark, and NO unrequested secondary platform icon pills like Xiaohongshu/Bilibili/Douyin below the title)"
+        )
     system_text = (
         f"You are an expert cover art director for {CREATOR_NAME}'s Xiaohongshu and Bilibili AI tool tutorial videos. "
         "Use the supplied oil-cover skill rules as the design spec. "
@@ -824,18 +956,17 @@ def build_analysis_messages(
         "within 0.5 seconds in a phone feed. Make that subject the dominant visual evidence, "
         "and make every other UI element serve or yield to it. "
         "Extract the few UI signals that explain the topic, rebuild them into a clean cover-ready screen, "
-        "and remove irrelevant navigation, long transcripts, old subtitles, random avatars, paths, timestamps, and tiny noisy text. "
+        "and remove irrelevant navigation, domain URLs, pricing figures, long transcripts, old subtitles, random avatars, paths, timestamps, and tiny noisy text. "
         +
         (
-            "The generated base must stay completely person-free. Reserve the deterministic lower-right portrait overlay-safe "
-            "area described below so the title, logo, labels, and primary evidence remain unobstructed. Do not draw the creator, "
+            "The generated base must stay completely person-free. Do not draw the creator, "
             "a silhouette, a placeholder, an avatar, a webcam bubble, a mascot, or any other person. A local code step adds the "
-            "single supplied transparent paper-cut creator portrait after generation. "
+            "single supplied transparent cutout creator portrait after generation. "
             if args.default_creator_portrait
             else "This cover must stay completely person-free: do not add any human, face, creator portrait, avatar, webcam bubble, mascot, or character. "
         )
         +
-        "The final image generator is Zenmux openai/gpt-image-2. The local script only extracts frames, "
+        f"The final image generator is Zenmux {args.image_model}. The local script only extracts frames, "
         "copies files, saves prompts, calls Zenmux APIs"
         +
         (
@@ -855,34 +986,61 @@ def build_analysis_messages(
         "same instruction in different words, do not give conflicting numbers or directions, and never rely "
         "on post-processing to fix the prompt. Prefer a tight, unambiguous prompt over a long padded one. "
         "Visual quality bar, fold these naturally into the one prompt without padding: "
-        "(1) design an intentional colour scheme with real atmosphere: a clean light base (white, light "
-        "gray, or a very pale tinted paper) carrying a soft pastel colour atmosphere of 1-3 neighbouring "
-        "hues that blend gently at the edges/corners/behind the screen — name the hues explicitly, for "
-        "example dusty periwinkle + soft pink, or cream + pale gold. Sample hues from the frame or logo "
-        "but soften them to a creamy/dusty pastel; never the raw high-saturation UI colour (no acid lime, "
-        "no neon green, no electric blue, no fluorescent blocks) and never a full-spectrum rainbow. The "
-        "atmosphere must be clearly visible — a nearly colorless gray canvas reads as unfinished — yet "
-        "stay soft and airy. Pair it with one pastel keyword chip on the title whose hue echoes the "
-        "atmosphere; "
-        "(2) make the screen/browser object intentionally overflow and get clipped by at least one canvas "
+        "(1) design a refined fine-art gallery editorial colour scheme with tactile gallery paper texture, airy abstract watercolor/pigment mist, and zero figurative scenery or plastic SaaS orbs: "
+        "a refined fine-art gallery light surface (#F8F9FA or #FAF8F5) with subtle tactile fine-art gallery paper grain, an ultra-fine architectural micro-grid, "
+        "and delicate, airy abstract watercolor/pigment mist washes of 1-2 cohesive low-saturation hues (sampled from the selected UI or logo, such as soft mist-celadon, "
+        "dusty slate-blue, or pale warm sand) gently blooming along the edges and behind the showcase across 30%-45% of the canvas — strictly abstract non-figurative "
+        "color-field mist wash ONLY: ZERO mountains, ZERO hills, ZERO ridges, ZERO horizon lines, ZERO pine trees, ZERO trees, ZERO branches/leaves/foliage, ZERO lakes or "
+        "water reflections, ZERO clouds, ZERO literal landscape or traditional Chinese ink-painting scenery; AND ZERO generic SaaS radial gradient orbs, ZERO circular "
+        "purple/orange/blue glow blobs, ZERO smooth plastic SaaS template gradients, ZERO dead flat plain white canvas, ZERO fluorescent pure blue or neon purple-cyan corner "
+        "glow, ZERO dirty yellow tint, ZERO full-spectrum rainbow. "
+        "Elevate the headline with commanding 100% pure deep-charcoal (#111827) magazine-editorial display serif typography and ONE restrained marker-wash highlight: "
+        "EVERY character of the main title MUST stay 100% pure deep charcoal / obsidian ink (#111827) — STRICTLY NO colored headline text (ZERO blue text, ZERO cobalt, "
+        "red, terracotta, green, amber, or purple ink on any headline character). Set the headline in either (a) bold high-contrast editorial Chinese display serif "
+        "(sculpted heavy vertical strokes, crisp thin horizontal strokes — authoritative and razor-sharp at small thumbnail size) OR (b) massive heavy modern geometric "
+        "sans-serif (Apple PingFang SC Heavy / SF Pro Display Bold) mixed with bold high-contrast display serif on the focal word or number; "
+        "apply ONE restrained focal highlight to at most ONE key focal word or number (e.g. a core metric or key verdict) using ONLY Editorial Marker Wash — a soft feathered, "
+        "low-saturation, semi-transparent hand-brushed pastel highlighter wash behind those pure #111827 glyphs (e.g. warm pale champagne #F4E4CE, soft mist-celadon #DAE8E2, "
+        "or muted pale ice-slate #DFE8F2, cohesive with the cover's watercolor mist palette) — strictly NO colored text on any headline character, NO solid opaque rectangle, "
+        "NO pill capsule, NO bordered box/button around title text, NO cheap fluorescent yellow highlighter block, and NO comic impact ticks; add ONE thin hand-painted brush "
+        "underline under line 2 in a low-saturation harmonious color echoing the cover palette (never default oversaturated pure cobalt blue); "
+        "(2) NEVER invent a fake white macOS checklist card with generic abstract icons and '01 / 02 / 03' green-check bullet lists, "
+        "and NEVER paste walls of dense tiny unreadable article text into a browser window. "
+        "For tool, web, design, or AI showcase videos, display the video's sharpest real output, before/after comparison, or clean focused "
+        "workspace large and clearly inside the tilted window, keeping surrounding empty canvas strictly clean (NO floating frosted-glass bars, "
+        "NO decorative translucent rectangles/shards, NO random geometric blocks — only when the core screen itself is an illustrated or 3D "
+        "artwork may tiny organic continuity touch the frame edge). "
+        "For pure-text, talking-head, or experience-review videos without a visual software showcase, completely REPLACE all raw article prose "
+        "paragraphs from Image 1 with a sleek Editorial Key-Insight / Metric Highlight Card inside a clean modern document/dashboard window, "
+        "placing 1 oversized real hero metric or core verdict immediately at the TOP of the card window followed by 2-3 large, crisp short-phrase "
+        "takeaways (ZERO copied prose paragraphs above the hero metric, zero garbled small body text, zero green checkmarks, zero fabricated facts). "
+        "Always simplify browser/window headers to a clean minimal bar with ZERO domain URLs (no .org/.com/http paths) and ZERO pricing/currency "
+        "figures (no ¥/$/元/price tags) unless pricing is the explicit topic; "
+        "(3) make the screen/browser object intentionally overflow and get clipped by at least one canvas "
         "edge, showing only about 80%-95% of it while keeping a visible top-left window edge, for a premium "
         "editorial close-up with real depth, never a small fully-centered complete screenshot; "
-        "(3) ground the screen with a soft graphite drop shadow plus a subtle contact shadow; "
-        "(4) when the evidence is a row of cards or thumbnails, show 3 oversized cards fully plus a 4th "
-        "clipped at the edge, not a flat strip of small ones; "
-        "(5) place the screen/browser object at a subtle 3D perspective tilt — rotated only a few degrees in "
-        "space (about 5-12 degrees) as if seen slightly from one side, with one edge nearer the viewer — for "
-        "gentle parallax depth and dimensionality; this intentionally overrides any 'front-facing flat / "
-        "0-degree rotation / no diagonal edge' default in the rules; keep all UI text readable and avoid "
+        "(4) ground the screen with a soft graphite drop shadow plus a subtle contact shadow; "
+        "(5) prioritize high-impact multi-card visual showcase galleries (2-3 oversized readable artwork/webpage cards side by side) "
+        "or rich, complete multi-pane software workspaces when they best prove the title; NEVER downgrade from the visually strongest "
+        "gallery or full-workspace frame just because the raw frame contains a browser URL bar or small corner pricing/currency text — "
+        "preserve the rich gallery or workspace visuals intact and cleanly erase all browser/sub-card domain URLs and every pricing/currency "
+        "figure during image generation (replacing price corners with clean whitespace or pure visual showcase content); "
+        "(6) place the screen/browser object at a subtle 3D perspective tilt — rotated only a few degrees in "
+        "space (about 5-10 degrees) as if seen slightly from one side, with one edge nearer the viewer — for "
+        "gentle parallax depth and dimensionality; keep all UI text crisp and readable and avoid "
         "extreme skew, fisheye, warping, or heavy rotation; "
-        "(6) make the main title unmistakably large — the covers live in phone and desktop feeds: in the 3:4 portrait "
-        "prompt each title line spans about 90%-96% of the safe-area width with a cap height around 8%-12% "
-        "of the canvas height; in the 4:3 landscape prompt each title line's cap height is about 11%-15% of "
-        "the canvas height with 3-6 characters per line; treat the 4:3 cover as the Bilibili homepage primary "
-        "and the 16:9 cover as a separate personal-space companion; in the 16:9 prompt use the same cap-height "
-        "range and keep the title as the first anchor; "
-        "when unsure, go bigger and break the title into "
-        "two short lines instead of shrinking it. "
+        f"(7) keep the brand anchor clean and make the headline unmistakably DOMINANT: {brand_anchor_system}; "
+        "NEVER stuff overly long brand names (>14 chars) into line 1, NEVER stack eyebrow + headline + subtitle into a crowded 3-4 layer text wall, "
+        "and NEVER add unrequested secondary platform icon pills (Xiaohongshu/Bilibili/Douyin) below the title (horizontal 4:3 and 16:9 left areas "
+        "stay clean with only the top brand anchor -> 2 giant tightly-leaded lines -> thin muted brush underline; 3:4 portrait may keep one minimal "
+        "short subtitle below the underline if needed). "
+        "Make the main title unmistakably HUGE so it fills the left zone without leaving a large empty void below: in 3:4 portrait each title "
+        "line spans about 92%-96% of safe-area width with cap height around 13%-17% of canvas height; in 4:3 and 16:9 landscape the left "
+        "headline column takes ~48%-54% width and each title line spans ~90%-96% of that column with giant cap height about 20%-26% of canvas "
+        "height and tight line-height (~1.05-1.15) across strictly 2 compact lines (typically 3-5 CJK chars per line, or concise model/product "
+        "name <=14 chars on line 1 + 4-6 CJK chars on line 2), vertically balanced across ~58%-72% "
+        "of left-column height; treat 4:3 as the Bilibili homepage primary and 16:9 as a separate personal-space companion. Keep the headline "
+        "dominant in the FINAL portrait-composited image. "
         "Return strict JSON only."
     )
     user_text = f"""
@@ -943,7 +1101,6 @@ Output strict JSON with this schema:
     "enabled": {str(bool(args.default_creator_portrait)).lower()},
     "mode": "{'local_code_composite' if args.default_creator_portrait else 'none'}",
     "placement": "{'lower-right, right-edge anchored, bottom-clipped' if args.default_creator_portrait else 'none'}",
-    "reserve_base_area": {str(bool(args.default_creator_portrait)).lower()},
     "reason": ""
   }},
   "color_plan": {{
@@ -985,22 +1142,22 @@ Output strict JSON with this schema:
 }}
 
 Important:
-- When a known title is provided, it is the final cover headline already distilled by the operator from the video content: use it as title.main essentially verbatim — you own only line breaks, typographic emphasis, and dropping a leading filler word if one slipped in. Do not rewrite it, soften it, or revert it to a generic video-title phrasing. Only when the known title is None should you distill title.main yourself from the subtitle/transcript, preferring the strongest concrete verdict in the speaker's own words.
-- Choosing selected_frame is the single biggest quality lever. The candidate frames have already been locally prefiltered for technical quality (sharpness, brightness, content) and spread across the video, so they should all be reasonably crisp — spend your judgement on WHICH one best represents the subject: prefer the frame that most clearly shows the named tool/product actually in use (its real interface, panel, result, or action), fully visible, clean, and large. Still reject any that slipped through: blurry/motion-blurred, fade/transition, near-empty intros, loading states, mostly-plain-text, or frames where the main evidence is occluded, cropped, or tiny. If several frames are similar, pick the cleanest and most on-topic; list the next best ones in backup_frames.
+- When a known title is provided, it is the final cover headline already distilled by the operator from the video content: use it as title.main essentially verbatim — you own only line breaks, typographic emphasis, and dropping a leading filler word if one slipped in. Do not rewrite it, soften it, or revert it to a generic video-title phrasing. Only when the known title is None should you distill title.main yourself from the subtitle/transcript, preferring the strongest concrete verdict in the speaker's own words. Cover copy must be direct and plain-spoken: say at a glance "what it is + how it is" or "what to do + what result". Never detour, tease, pun, or hide behind abstract concepts/metaphors/suspense. Ban reference-less dangling numbers/fractions and hollow template subtitles (真实项目实测/硬核深度实测/创意新玩法/全流程实战/保姆级指南). A subtitle never rescues a vague main title.
+- Choosing selected_frame is the single biggest quality lever. Decouple frame selection from text cleanup: judge candidates STRICTLY by visual impact, information richness, and on-topic proof. The candidate frames have already been locally prefiltered for technical quality (sharpness, brightness, content) and spread across the video, so they should all be reasonably crisp — strongly PREFER the most visually compelling multi-card showcase gallery (e.g. multiple high-taste design/webpage cards side by side), rich complete multi-pane software workspace, or unmistakable core output/before-after view of the named tool/product. NEVER reject or downgrade from the visually strongest gallery or full-workspace frame just because its raw browser bar shows a domain URL (e.g. ui.oiloil.org) or a card corner contains small price/currency text (e.g. 99元, ¥268, $39) — select that strongest frame anyway and instruct the image-generation stage to preserve its rich multi-card/workspace visuals intact while cleanly erasing every URL and pricing/currency figure (replacing price areas with clean whitespace or pure visual content). Only avoid dedicated checkout/pricing-table pages with no real showcase, blurry/motion-blurred frames, fade/transitions, near-empty intros, loading states, or raw dense long-form text walls when a stronger visual frame exists. If several frames are similar, pick the richest and most on-topic; list the next best ones in backup_frames.
 - The three prompts must explicitly mention exact 3:4, exact 4:3, and exact 16:9 respectively.
-- The prompts must include the mandatory visible background sentence from the rules.
-- The color_plan must follow the cover colour system from the rules: a clean light base plus a soft pastel atmosphere of 1-3 neighbouring hues, and one keyword-chip accent echoing the atmosphere. Write gradient_source as the named pastel hues (e.g. "dusty periwinkle + soft pink") and accent as the chip colour — creamy/dusty versions, never the raw saturated UI colour, never neon or full-spectrum rainbow.
-- The prompts must tell gpt-image-2 to create one complete final cover in one image.
-- The prompts must preserve real tutorial evidence from the selected frame and remove unrelated people/webcam/avatar/subtitles from the source screen and rebuilt UI.
-- {"The prompts must keep the generated base person-free and reserve the lower-right portrait overlay-safe area. For 3:4 reserve x=48%-100%, y=56%-100%; for 4:3 reserve x=60%-100%, y=37%-100%; for 16:9 reserve x=62%-100%, y=37%-100%. Put no title, logo, label, or primary evidence there. Continue only background and noncritical screen detail under it; never draw a placeholder or portrait. The local script will composite the fixed transparent paper-cut portrait after generation." if args.default_creator_portrait else "The prompts must not add a creator portrait. Keep the final cover completely person-free: no human face, no avatar, no webcam bubble, no mascot, no character, and no portrait thumbnail."}
-- {"Do not request or depend on the creator portrait as a generation reference. The portrait is applied later at a fixed layout: 3:4 = 55% canvas width, 6% past the right edge, top 58%; 4:3 = 38% canvas width, 3% past the right edge, top 40%; 16:9 = 32% canvas width, 2% inside the right edge, top 40%." if args.default_creator_portrait else "Use software UI evidence, product logo, workflow chips, cursor marks, panels, and text hierarchy as the personal-brand signal instead of any person or face."}
-- The prompts must not copy the selected screenshot as-is. They must specify a screenshot distillation plan: keep only 2-3 essential UI signals, remove noisy sidebars/long text/unrelated details, and rebuild the screen area as a clean real-feeling UI.
+- The prompts must include the mandatory visible background sentence from the rules (refined fine-art gallery light surface with subtle tactile gallery paper grain + ultra-fine architectural micro-grid + delicate airy non-figurative abstract watercolor/pigment mist washes; explicitly ZERO mountains/hills/ridges/horizon lines/pine trees/branches/leaves/lakes/clouds/literal landscape scenery AND ZERO generic SaaS radial gradient orbs / circular purple-orange-blue glow blobs).
+- The color_plan must follow the cover colour system from the rules: a refined fine-art gallery light surface (#F8F9FA or #FAF8F5) with subtle fine-art gallery paper grain, an ultra-fine architectural micro-grid, and delicate airy abstract watercolor/pigment mist washes of 1-2 cohesive low-saturation hues (strictly non-figurative color-field mist wash ONLY — ZERO mountains/trees/leaves/lakes/literal landscape scenery, ZERO generic SaaS radial gradient orbs or circular purple/orange/blue glow blobs, NO dead flat plain white canvas, NO fluorescent pure blue or neon purple-cyan corner glow, NO dirty yellow tint), {brand_anchor_user}, oversized commanding 100% pure deep-charcoal (#111827) editorial headline typography (high-contrast Chinese display serif or heavy sans + display serif mix; STRICTLY NO colored headline text — ZERO blue/cobalt/red/green/amber text on any headline character) with ONE restrained focal-word highlight using ONLY Editorial Marker Wash (soft feathered low-saturation semi-transparent hand-brushed pastel wash behind the pure #111827 glyphs, never solid rectangle, never fluorescent yellow, never pill capsule or bordered box), and one thin low-saturation harmonious hand-painted brush underline under line 2 (never default oversaturated pure blue). Write gradient_source as the named muted watercolor mist hues (e.g. "soft mist-celadon + pale warm sand" or "dusty slate-blue + pale stone") and accent as the soft pastel marker-wash / thin brush-underline colour.
+- The prompts must tell {args.image_model} to create one complete final cover in one image.
+- The prompts must preserve the rich multi-card gallery or complete workspace visual layout from the selected frame, remove unrelated people/webcam/avatar/subtitles, and cleanly erase ALL browser/sub-card domain URLs (zero .org/.com/.app/http text in any address bar) and ALL corner pricing/currency tags or purchase copy (zero 99元/¥268/$39/¥/$/元/买断), replacing erased price corners with clean whitespace or pure visual showcase continuation.
+- {"The prompts must keep the generated base person-free. Never draw a placeholder or portrait. The local script will composite the fixed transparent cutout portrait after generation." if args.default_creator_portrait else "The prompts must not add a creator portrait. Keep the final cover completely person-free: no human face, no avatar, no webcam bubble, no mascot, no character, and no portrait thumbnail."}
+- {"Do not request or depend on the creator portrait as a generation reference. The portrait is applied later at a fixed layout: 3:4 = 55% canvas width, 6% past the right edge, top 58%; 4:3 = 38% canvas width, 3% past the right edge, top 40%; 16:9 = 32% canvas width, 2% inside the right edge, top 40%." if args.default_creator_portrait else "Use software UI evidence, product identity, and editorial typography hierarchy as the personal-brand signal instead of any person or face."}
+- The prompts must not copy the selected screenshot as-is, must NEVER replace real visual work with a fake white macOS checklist window, generic abstract icons, or "01/02/03" green-check bullet lists, and must NEVER paste dense walls of tiny unreadable article text into a browser window. For tool/web/design videos, keep empty canvas around the tilted window strictly clean (NO floating frosted-glass bars or random translucent blocks). For pure-text / experience-review videos without a software showcase, completely REPLACE all raw article prose paragraphs from Image 1 with a clean Editorial Key-Insight / Metric Highlight Card placing 1 oversized real metric or core verdict immediately at the TOP of the card window + 2-3 large crisp short-phrase takeaways (ZERO copied prose paragraphs above the hero metric, zero garbled body text, zero green checkmarks).
 - The prompts must include a visual communication plan: the one-glance subject, the primary evidence, the maximum size of supporting evidence, and what to delete/crop if the primary evidence becomes too small.
-- If the primary evidence is a row/grid/gallery/list of result cards, cover thumbnails, generated images, or comparison examples, the prompts must make those results large and readable as the dominant gallery. Do not shrink them into a faithful full-workspace screenshot.
-- The prompts must include a title decoration plan: the title area cannot be plain text only. Add 1-2 tasteful, content-related title accents such as a subtle keyword highlight, thin underline, small workflow label, cursor mark, bracket, or UI state chip derived from the current title, screenshot, subtitle, topic, or product identity.
+- When the selected frame is a rich multi-card visual gallery or complete multi-pane workspace, preserve that multi-card showcase (2-3 large, crisp, high-taste cards side by side) or complete workspace layout in the tilted window, and perform clean text refinement during generation to erase only browser URLs, dense filter chips, and corner pricing/currency text.
+- The prompts must include a commanding editorial title styling plan: use high-contrast bold editorial Chinese display serif OR heavy geometric sans + bold display serif mix with 100% of main headline glyphs in pure deep charcoal (#111827) — STRICTLY NO colored headline text (ZERO blue/cobalt/red/green/amber headline characters); highlight at most ONE focal word or number via Editorial Marker Wash ONLY (a soft feathered low-saturation translucent pastel wash behind the black glyphs — never colored text, never solid rectangle, never fluorescent yellow, never pill capsule or bordered box), add one thin low-saturation harmonious hand-painted brush underline under line 2, {brand_anchor_title_rule}.
 - The prompts must not ask for local post-processing.
 - {subtitle_instruction}
-- For the 4:3 and 16:9 horizontal prompts, the main title must be the first visual anchor, while the selected screen evidence remains large and readable. Treat 4:3 as the Bilibili homepage primary upload asset and 16:9 as a separate personal-space companion. All prompts must state the title size explicitly (portrait: each line spans ~90%-96% of the safe-area width; landscape: cap height ~11%-15% of canvas height) so the title cannot come out small.
+- For the 4:3 and 16:9 horizontal prompts, the main title must be the unmistakable first visual anchor filling the left column without leaving a huge empty void below, while the selected screen evidence remains large and readable. Treat 4:3 as the Bilibili homepage primary upload asset and 16:9 as a separate personal-space companion. All prompts must state the HUGE title size explicitly (portrait: each line spans ~92%-96% of safe-area width with cap height ~13%-17%; landscape: left column ~48%-54% width, each line spans ~90%-96% of that column with cap height ~20%-26% of canvas height, tight line-height ~1.05-1.15, strictly 2 compact lines — typically 3-5 CJK chars each, or concise model/product name <=14 chars on line 1 + 4-6 CJK chars on line 2 — vertically balanced across ~58%-72% of left-column height) so the title cannot come out small.
 """
     content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
     for item in frames:
@@ -1166,12 +1323,28 @@ def redact_payload(payload: Any) -> Any:
     return payload
 
 
-def requested_aspects(args: argparse.Namespace) -> tuple[str, ...]:
-    if args.aspect == "all":
-        return ("3x4", "4x3", "16x9")
-    if args.aspect == "both":
+VALID_ASPECT_KEYS = ("3x4", "4x3", "16x9")
+
+
+def parse_aspect_spec(raw: str) -> tuple[str, ...]:
+    spec = str(raw or "all").strip().lower()
+    if spec == "all":
+        return VALID_ASPECT_KEYS
+    if spec == "both":
         return ("3x4", "4x3")
-    return (args.aspect,)
+    tokens = [part.strip() for part in spec.split(",") if part.strip()]
+    if not tokens:
+        raise ValueError(f"Invalid --aspect value: {raw!r}")
+    for token in tokens:
+        if token not in VALID_ASPECT_KEYS:
+            raise ValueError(
+                f"Invalid --aspect token {token!r}; expected all, both, or comma-separated subset of {VALID_ASPECT_KEYS}"
+            )
+    return tuple(key for key in VALID_ASPECT_KEYS if key in tokens)
+
+
+def requested_aspects(args: argparse.Namespace) -> tuple[str, ...]:
+    return parse_aspect_spec(getattr(args, "aspect", "all"))
 
 
 def aspect_size(args: argparse.Namespace, aspect_key: str) -> str:
@@ -1196,14 +1369,141 @@ def strip_external_subtitle(prompt: str) -> str:
     return prompt.strip()
 
 
-def product_logo_guard(logos: list[dict[str, str]]) -> str:
+def exact_title_lines(title: str, suggested_lines: Any = None) -> list[str]:
+    """Split a locked operator title without dropping or rewriting any text."""
+    value = " ".join(title.split())
+    if not value:
+        return []
+    if isinstance(suggested_lines, list) and suggested_lines and all(
+        isinstance(line, str) and line.strip() for line in suggested_lines
+    ):
+        candidates = [" ".join(line.split()) for line in suggested_lines]
+        position = 0
+        valid = True
+        for index, line in enumerate(candidates):
+            if not value.startswith(line, position):
+                valid = False
+                break
+            position += len(line)
+            if index < len(candidates) - 1:
+                if value[position:position + 1] == " ":
+                    position += 1
+                elif re.search(r"[A-Za-z0-9_.-]$", line) and re.match(
+                    r"[A-Za-z0-9_.-]", candidates[index + 1]
+                ):
+                    valid = False
+                    break
+        if valid and position == len(value):
+            return candidates
+    words = value.split(" ")
+    if len(words) == 1:
+        if len(value) == 1 or re.search(r"[A-Za-z0-9]", value):
+            return [value]
+        midpoint = max(1, len(value) // 2)
+        return [value[:midpoint], value[midpoint:]]
+    def _display_width(text: str) -> int:
+        return sum(2 if ord(ch) > 127 else 1 for ch in text)
+
+    split_at = min(
+        range(1, len(words)),
+        key=lambda index: abs(_display_width(" ".join(words[:index])) - _display_width(" ".join(words[index:]))),
+    )
+    return [" ".join(words[:split_at]), " ".join(words[split_at:])]
+
+
+def lock_known_title(args: argparse.Namespace, analysis: dict[str, Any]) -> list[str]:
+    """Keep a supplied cover title exact in analysis and every generation prompt."""
+    if not args.title or not str(args.title).strip():
+        return []
+    exact_title = " ".join(str(args.title).split())
+    title = analysis.setdefault("title", {})
+    if not isinstance(title, dict):
+        title = {}
+        analysis["title"] = title
+    lines = exact_title_lines(exact_title, title.get("line_breaks"))
+    notes: list[str] = []
+    if title.get("main") != exact_title or title.get("line_breaks") != lines:
+        notes.append("locked the operator-supplied title verbatim.")
+    title["main"] = exact_title
+    title["line_breaks"] = lines
+
+    title_instruction = (
+        f"Title text: {json.dumps(exact_title, ensure_ascii=False)} with exact line breaks "
+        f"{json.dumps(chr(10).join(lines), ensure_ascii=False)}"
+    )
+    quoted_text = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
+    # Consume the complete title clause, including model-specific "on line N"
+    # syntax. Quoted tokens protect decimal points and punctuation in titles.
+    clause_boundary = (
+        r"(?:[,;]\s*|\s+)(?:with\s+)?(?:a\s+)?"
+        r"(?:(?:optional|short|smaller|external)\s+)*subtitle\b"
+        r"|[.;](?=\s|$)|\n"
+        r"|\b(?:Composition|Colour system|Color system|Text style|Title decoration):"
+    )
+    title_clause = rf"Title text:\s*(?:{quoted_text}|(?!{clause_boundary}).)*"
+    title_rendering_guard = (
+        "Title rendering guard: render only the locked title text, with each word appearing "
+        "only as often as in that title. Apply highlights to existing title glyphs; do not add "
+        "another copy of a title word in a chip, badge, or decoration. If an emphasized phrase "
+        "crosses a title line break, style its existing fragments in place."
+    )
+    prompts = analysis.get("prompts", {})
+    if isinstance(prompts, dict):
+        for key, item in prompts.items():
+            if not isinstance(item, dict):
+                continue
+            prompt = str(item.get("prompt", ""))
+            replacements = 0
+
+            def replace_title(_match: re.Match[str]) -> str:
+                nonlocal replacements
+                replacements += 1
+                return title_instruction if replacements == 1 else ""
+
+            locked, count = re.subn(
+                title_clause,
+                replace_title,
+                prompt,
+                flags=re.I | re.S,
+            )
+            if not count:
+                locked = title_instruction + ".\n" + prompt
+            if title_rendering_guard not in locked:
+                locked += "\n" + title_rendering_guard
+            if locked != prompt:
+                item["prompt"] = locked
+                notes.append(f"{key}: locked exact title text in generation prompt.")
+    return notes
+
+
+def product_logo_guard(logos: list[dict[str, str]], *, icon_only: bool = False) -> str:
     if not logos:
-        return ""
+        return (
+            " Product identity guard: no verified product logo reference is supplied. "
+            "Use ONLY text-only brand wordmark or minimal uppercase category kicker above the title — "
+            "STRICTLY NO icon, NO symbol, NO emblem, NO badge, and NO invented logo mark next to or above the text. "
+            "Do not promote secondary platforms mentioned in the transcript (such as Xiaohongshu, Bilibili, or Douyin) "
+            "into exterior icon pills below the title. Use exact product-name text and real UI evidence for identity."
+        )
     names = ", ".join(Path(item.get("path", "")).name for item in logos if item.get("path"))
+    if icon_only:
+        return (
+            " Product identity guard: use the supplied logo reference image"
+            f"{'s' if len(logos) > 1 else ''} ({names}) for the real product mark. "
+            "Preserve the reference logo's actual silhouette, proportions, and mark style. "
+            "Render ONLY the clean standalone graphic logo icon (icon-only) at a small, clean editorial scale above the title — "
+            "STRICTLY DO NOT render or repeat the brand or model name text beside, next to, or above the logo icon, "
+            "because the main title already contains that brand/model name. "
+            "Never draw a giant faded logo watermark in the background. "
+            "Do not invent, simplify, replace, or approximate it with a generic code icon, braces icon, "
+            "random abstract symbol, unrelated app logo, or text-only substitute."
+        )
     return (
         " Product identity guard: use the supplied logo reference image"
         f"{'s' if len(logos) > 1 else ''} ({names}) for the real product mark. "
         "Preserve the reference logo's actual silhouette, proportions, and mark style. "
+        "Render the logo at a small, clean editorial scale above the title or in the window header; "
+        "never draw a giant faded logo watermark in the background. "
         "Do not invent, simplify, replace, or approximate it with a generic code icon, braces icon, "
         "random abstract symbol, unrelated app logo, or text-only substitute."
     )
@@ -1214,6 +1514,7 @@ def hard_rule_backfill(
     aspect_key: str,
     logos: list[dict[str, str]],
     analysis: dict[str, Any] | None = None,
+    title: str = "",
 ) -> tuple[str, list[str]]:
     """Append a rule ONLY when the model's own prompt omitted it.
 
@@ -1238,46 +1539,54 @@ def hard_rule_backfill(
 
     if "grid" not in low or "background" not in low:
         prompt += (
-            " Mandatory visible background: full-canvas clean base, visible fine grid, a soft pastel "
-            "colour atmosphere of 1-3 neighbouring hues (sampled from the selected image, softened to a "
-            "creamy/dusty pastel) glowing gently from the edges or corners, very light grain; the "
-            "atmosphere must be clearly visible yet soft — no neon or acid hues, no full-spectrum "
-            "rainbow, no plain colourless canvas."
+            " Mandatory visible background: full-canvas refined fine-art gallery light surface (#F8F9FA or #FAF8F5) "
+            "with subtle tactile fine-art gallery paper grain, an ultra-fine architectural micro-grid, and delicate airy "
+            "abstract watercolor/pigment mist washes of 1-2 cohesive low-saturation hues (sampled from the selected UI "
+            "or logo, such as soft mist-celadon, dusty slate-blue, or pale warm sand) gently blooming along the edges "
+            "and behind the showcase across 30%-45% of the canvas — strictly abstract non-figurative color-field mist "
+            "wash ONLY: ZERO mountains, ZERO hills, ZERO ridges, ZERO horizon lines, ZERO pine trees, ZERO trees, "
+            "ZERO branches/leaves/foliage, ZERO lakes or water reflections, ZERO clouds, ZERO literal landscape or "
+            "traditional Chinese ink-painting scenery; AND ZERO generic SaaS radial gradient orbs, ZERO circular "
+            "purple/orange/blue glow blobs, ZERO dead flat plain white canvas, ZERO neon or fluorescent corner glow, "
+            "ZERO dirty yellow tint."
         )
         notes.append(f"{aspect_key}: backfilled mandatory background.")
+        low = prompt.lower()
 
     # Specific colour sampling: avoid a vague 'sampled from the image' with no named hue.
     color_plan = analysis.get("color_plan", {}) if isinstance(analysis.get("color_plan"), dict) else {}
     gradient_source = str(color_plan.get("gradient_source", "")).strip()
     accent = str(color_plan.get("accent", "")).strip()
     hues = ("orange", "blue", "green", "red", "purple", "pink", "cyan", "amber", "teal",
-            "violet", "warm", "cool", "cream", "lime", "indigo", "gold", "yellow")
+            "violet", "warm", "cool", "cream", "lime", "indigo", "gold", "yellow", "slate", "sage", "stone", "apricot", "celadon", "sand")
     if not any(h in low for h in hues):
         if gradient_source or accent:
             detail = gradient_source or "the dominant tones of the selected image"
-            tail = f"; title accent uses {accent}" if accent else ""
+            tail = f"; soft pastel marker-wash and thin brush underline use {accent}" if accent else ""
             prompt += (
-                f" Colour sampling: build the background atmosphere from {detail}{tail}; soften every hue "
-                "to a creamy/dusty pastel before use."
+                f" Colour sampling: build the delicate abstract watercolor/pigment mist wash from {detail}{tail}; "
+                "keep every background hue low-saturation, airy, and non-figurative."
             )
             notes.append(f"{aspect_key}: backfilled specific colour sampling.")
         else:
             prompt += (
-                " Colour sampling: sample 1-3 neighbouring hues of the selected screen for the background "
-                "atmosphere and title accent, softened to creamy/dusty pastels."
+                " Colour sampling: sample 1-2 harmonious low-saturation hues from the selected UI for the delicate "
+                "abstract watercolor/pigment mist wash and soft pastel marker-wash behind the focal word."
             )
             notes.append(f"{aspect_key}: backfilled colour-hue instruction.")
 
-    # Colour discipline: a visible pastel atmosphere — neither neon nor colourless.
-    if not any(k in low for k in ("pastel", "creamy", "dusty", "muted", "desaturat", "soft pink",
-                                  "pale gold", "periwinkle")):
+    # Background discipline: fine-art gallery abstract pigment mist — neither figurative landscape nor plastic SaaS orbs.
+    if ("zero mountains" not in low and "no mountains" not in low) or (
+        "saas" not in low and "gradient orbs" not in low and "glow blobs" not in low
+    ):
         prompt += (
-            " Colour discipline: the background must carry a clearly visible soft pastel atmosphere of 1-3 "
-            "neighbouring hues blending gently at the edges or behind the screen, with one pastel keyword "
-            "chip echoing it — never neon or acid hues, fluorescent blocks, or a full-spectrum rainbow; but "
-            "never a plain colourless gray canvas either."
+            " Background discipline: refined fine-art gallery light surface (#F8F9FA / #FAF8F5) with subtle gallery "
+            "paper grain, ultra-fine architectural micro-grid, and strictly abstract non-figurative watercolor/pigment "
+            "mist wash — ZERO mountains, ZERO hills, ZERO ridges, ZERO horizon lines, ZERO pine trees, ZERO branches/leaves/foliage, "
+            "ZERO lakes/water, ZERO clouds, ZERO literal landscape or traditional Chinese ink-painting scenery; AND ZERO "
+            "generic SaaS radial gradient orbs, ZERO circular purple/orange/blue glow blobs, ZERO dead flat plain white canvas."
         )
-        notes.append(f"{aspect_key}: backfilled colour discipline.")
+        notes.append(f"{aspect_key}: backfilled gallery abstract mist anti-landscape and anti-orb discipline.")
 
     # Screen depth crop: overflow + edge clip for the premium close-up (立体感).
     if not any(k in low for k in ("overflow", "clipped by", "cropped by", "clip the", "crop the",
@@ -1292,7 +1601,7 @@ def hard_rule_backfill(
     # Subtle 3D perspective tilt for parallax depth (overrides the flat default).
     if not any(k in low for k in ("perspective tilt", "3d perspective", "parallax", "tilted", "angled view", "isometric")):
         prompt += (
-            " Perspective override: render the screen object at a subtle 3D perspective tilt of about 5-12 degrees "
+            " Perspective override: render the screen object at a subtle 3D perspective tilt of about 5-10 degrees "
             "(seen slightly from one side, one edge nearer the viewer) for gentle parallax depth; this overrides any "
             "front-facing-flat or 0-degree wording above. Keep UI text readable; avoid extreme skew or warping."
         )
@@ -1309,10 +1618,63 @@ def hard_rule_backfill(
         prompt += " Add a soft contact shadow close to `0 4px 12px rgba(30,35,40,0.06)` under the screen for grounded depth."
         notes.append(f"{aspect_key}: backfilled contact shadow.")
 
-    logo_guard = product_logo_guard(logos)
-    if logo_guard and "Product identity guard:" not in prompt and "logo reference" not in low:
+    effective_title = str(title or "").strip()
+    if not effective_title and isinstance(analysis.get("title"), dict):
+        effective_title = str(analysis["title"].get("main", "")).strip()
+    icon_only_logo = bool(logos) and title_contains_logo_brand(effective_title, logos)
+
+    if not logos:
+        cleaned = re.sub(r"\blogo\s+lockup\b", "text-only wordmark (no icon)", prompt, flags=re.I)
+        if cleaned != prompt:
+            prompt = cleaned
+            notes.append(f"{aspect_key}: replaced conflicting logo lockup wording with text-only wordmark.")
+    elif icon_only_logo:
+        cleaned = re.sub(
+            r"\b(?:small\s+)?(?:independent\s+)?(?:product\s+)?logo\s*\+\s*(?:refined\s+)?(?:small\s+)?brand\s+name\b",
+            "clean standalone graphic logo icon (icon-only, no brand text beside it)",
+            prompt,
+            flags=re.I,
+        )
+        if cleaned != prompt:
+            prompt = cleaned
+            notes.append(f"{aspect_key}: switched logo + brand name wording to icon-only because title already names the brand.")
+
+    logo_guard = product_logo_guard(logos, icon_only=icon_only_logo)
+    if logo_guard and "Product identity guard:" not in prompt:
         prompt += logo_guard
-        notes.append(f"{aspect_key}: backfilled product logo reference.")
+        notes.append(f"{aspect_key}: backfilled product identity guard.")
+
+    if "serif" not in low and "pingfang" not in low and "editorial" not in low:
+        prompt += (
+            " Typography guard: render the oversized 2-line main title in commanding magazine-editorial typography "
+            "(high-contrast bold Chinese display serif OR heavy geometric sans-serif mixed with bold display serif on "
+            "the focal word), keeping 100% of headline characters pure deep charcoal (#111827) with ZERO blue or "
+            "colored headline text; apply at most ONE restrained Editorial Marker Wash behind the single focal word "
+            "(soft feathered low-saturation semi-transparent pastel wash behind the black glyphs — strictly NO colored "
+            "headline text, NO solid opaque rectangle, NO pill capsule, NO bordered box, NO cheap fluorescent yellow "
+            "highlighter, and NO comic impact ticks)."
+        )
+        notes.append(f"{aspect_key}: backfilled editorial typography guard.")
+    elif "zero blue text" not in low and "no colored headline text" not in low and "zero blue or colored headline" not in low:
+        prompt += (
+            " Headline ink guard: keep 100% of main headline characters pure deep charcoal (#111827) — STRICTLY NO "
+            "colored headline text (ZERO blue, cobalt, red, green, amber, or purple ink on any headline glyphs); "
+            "highlight at most ONE focal word using ONLY a soft feathered low-saturation translucent pastel wash behind "
+            "the pure black glyphs."
+        )
+        notes.append(f"{aspect_key}: backfilled pure-black headline ink guard.")
+
+    if "screen cleanup guard:" not in low and (
+        ("domain url" not in low and "browser url" not in low)
+        or ("pricing" not in low and "currency" not in low)
+    ):
+        prompt += (
+            " Screen cleanup guard: preserve the selected frame's rich visual layout intact while cleanly erasing ALL "
+            "browser or sub-card domain URLs (ZERO .org/.com/.app/http text in any address bar) and ALL corner pricing "
+            "or currency figures/purchase copy (ZERO ¥/$/元/99元/¥268/$39/买断), replacing erased price corners with "
+            "clean whitespace or pure visual showcase continuation."
+        )
+        notes.append(f"{aspect_key}: backfilled URL and pricing cleanup guard.")
 
     return prompt, notes
 
@@ -1328,14 +1690,20 @@ def apply_script_guards(
     Unlike the legacy link, this does NOT append distillation / visual / crop /
     decoration / layout guards onto every prompt. Those are the model's job now.
     We only enforce non-negotiables such as exact aspect, mandatory background,
-    depth cues, real logo, and the deterministic creator-overlay safe area when
-    the prompt omitted them.
+    depth cues, real logo, and the person-free base when the prompt omitted them.
     """
     if not isinstance(analysis, dict):
         return analysis
     logos = logos or []
     analysis["creator_portrait_plan"] = creator_portrait_plan(args.default_creator_portrait)
+    if not logos:
+        analysis["logo_plan"] = {
+            "outside_logo_or_mark": "",
+            "source": "",
+            "reason": "No verified logo reference matched the primary title/topic; keep identity text-and-UI-only.",
+        }
 
+    title_lock_notes = lock_known_title(args, analysis)
     title = analysis.setdefault("title", {})
     if isinstance(title, dict) and not args.allow_subtitle:
         title["subtitle"] = ""
@@ -1344,7 +1712,7 @@ def apply_script_guards(
     if not isinstance(prompts, dict):
         return analysis
 
-    postprocess_notes: list[str] = []
+    postprocess_notes: list[str] = list(title_lock_notes)
     for key, item in prompts.items():
         if not isinstance(item, dict):
             continue
@@ -1361,7 +1729,7 @@ def apply_script_guards(
                 prompt += " No external subtitle outside the main title; keep the outside cover text limited to the main title and the small product mark."
                 postprocess_notes.append(f"{key}: enforced no-subtitle.")
 
-        prompt, notes = hard_rule_backfill(prompt, key, logos, analysis)
+        prompt, notes = hard_rule_backfill(prompt, key, logos, analysis, title=getattr(args, "title", ""))
         postprocess_notes.extend(notes)
 
         if (
@@ -1370,7 +1738,7 @@ def apply_script_guards(
             and "Local portrait composite guard:" not in prompt
         ):
             prompt += creator_portrait_prompt_guard(key)
-            postprocess_notes.append(f"{key}: reserved deterministic creator portrait overlay area.")
+            postprocess_notes.append(f"{key}: kept the base person-free for the local portrait composite.")
 
         item["prompt"] = prompt
 
@@ -1574,6 +1942,13 @@ def selected_reference_paths(
     return selected
 
 
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+
+
 def generate_images(
     args: argparse.Namespace,
     api_key: str,
@@ -1583,9 +1958,43 @@ def generate_images(
     analysis: dict[str, Any],
     refs: list[Path],
     sidecars: dict[str, Path],
+    creator_portrait_overlay: dict[str, Any] | None = None,
+    portrait_records_out: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     results: dict[str, str] = {}
     prompts = analysis.get("prompts", {})
+    do_inline_composite = bool(getattr(args, "default_creator_portrait", False) and creator_portrait_overlay)
+    overlay_path = Path(str(creator_portrait_overlay["path"])) if do_inline_composite and creator_portrait_overlay else None
+    cover_state_file: Path | None = getattr(args, "cover_state_file", None) or (work_dir / "generation_state.json")
+    state_lock = threading.Lock()
+
+    def update_cover_state(aspect_key: str, entry: dict[str, Any]) -> None:
+        if not cover_state_file:
+            return
+        with state_lock:
+            current: dict[str, Any] = {}
+            if cover_state_file.exists():
+                try:
+                    loaded = json.loads(cover_state_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        current = loaded
+                except Exception:
+                    current = {}
+            aspects_map = current.get("aspects")
+            if not isinstance(aspects_map, dict):
+                aspects_map = {}
+            existing_entry = aspects_map.get(aspect_key)
+            merged_entry = {**(existing_entry if isinstance(existing_entry, dict) else {}), **entry, "updatedAt": datetime.now().isoformat(timespec="seconds")}
+            aspects_map[aspect_key] = merged_entry
+            current["aspects"] = aspects_map
+            statuses = [v.get("status") for v in aspects_map.values() if isinstance(v, dict)]
+            if statuses and all(s == "ready" for s in statuses):
+                current["status"] = "ready"
+            elif statuses and all(s == "generated" for s in statuses):
+                current["status"] = "generated"
+            else:
+                current.setdefault("status", "generating")
+            _write_json_atomic(cover_state_file, current)
 
     jobs = []
     for key in requested_aspects(args):
@@ -1596,11 +2005,12 @@ def generate_images(
             print(f"Skip {key}: empty prompt")
             continue
         jobs.append((key, prompt, size))
+        update_cover_state(key, {"status": "generating", "path": str(base_dir / f"{stem}_{key}.png")})
 
     if not jobs:
         return results
 
-    def generate_one(key: str, prompt: str, size: str) -> tuple[str, str]:
+    def generate_one(key: str, prompt: str, size: str) -> tuple[str, str, dict[str, Any] | None]:
         print(f"Generating {key} cover via {args.image_model} at {size}...")
 
         output = base_dir / f"{stem}_{key}.png"
@@ -1635,22 +2045,50 @@ def generate_images(
 
         raw_path = work_dir / f"{key}.response.json"
         raw_path.write_text(json.dumps(response, ensure_ascii=False, indent=2), encoding="utf-8")
-        save_image_response(response, output, args.timeout)
 
-        sidecars[key].write_text(
-            prompt_sidecar_text(key, size, prompt, analysis, refs, str(output), "GENERATED"),
-            encoding="utf-8",
-        )
-        return key, str(output)
+        record: dict[str, Any] | None = None
+        if do_inline_composite and overlay_path is not None:
+            # Stream portrait compositing right inside the worker thread so the final output
+            # file lands atomically with its portrait without waiting for slower sibling aspects.
+            base_path = work_dir / f"{key}.generated-base.png"
+            save_image_response(response, base_path, args.timeout)
+            record = composite_creator_portrait(base_path, output, overlay_path, key)
+            sidecars[key].write_text(
+                prompt_sidecar_text(
+                    key,
+                    size,
+                    prompt,
+                    analysis,
+                    refs,
+                    str(output),
+                    "GENERATED_AND_CODE_COMPOSITED",
+                    record,
+                ),
+                encoding="utf-8",
+            )
+        else:
+            temp_out = output.with_name(f".{output.name}.{uuid.uuid4().hex}.tmp.png")
+            save_image_response(response, temp_out, args.timeout)
+            os.replace(temp_out, output)
+            sidecars[key].write_text(
+                prompt_sidecar_text(key, size, prompt, analysis, refs, str(output), "GENERATED"),
+                encoding="utf-8",
+            )
+
+        update_cover_state(key, {"status": "generated", "path": str(output)})
+        return key, str(output), record
 
     failures: list[str] = []
+    inline_records: dict[str, Any] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as executor:
         future_map = {executor.submit(generate_one, *job): job[0] for job in jobs}
         for future in concurrent.futures.as_completed(future_map):
             key = future_map[future]
             try:
-                result_key, path = future.result()
+                result_key, path, record = future.result()
                 results[result_key] = path
+                if record is not None:
+                    inline_records[result_key] = record
             except Exception as exc:
                 sidecars[key].write_text(
                     prompt_sidecar_text(
@@ -1664,8 +2102,17 @@ def generate_images(
                     ),
                     encoding="utf-8",
                 )
+                update_cover_state(key, {"status": "generation_error", "error": str(exc)})
                 print(f"Error: {key} generation failed: {exc}", file=sys.stderr)
                 failures.append(key)
+
+    if inline_records:
+        (work_dir / "portrait_composite.json").write_text(
+            json.dumps(inline_records, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        if portrait_records_out is not None:
+            portrait_records_out.update(inline_records)
 
     # A single failed aspect must not discard the others that already succeeded.
     if failures and not results:
@@ -1813,16 +2260,28 @@ def main() -> None:
     results: dict[str, str] = {}
     portrait_composites: dict[str, Any] = {}
     if not args.skip_generate and not args.dry_run:
-        results = generate_images(args, api_key, work_dir, base_dir, stem, analysis, refs, sidecars)
-        portrait_composites = apply_creator_portrait_composites(
+        results = generate_images(
             args,
+            api_key,
             work_dir,
+            base_dir,
+            stem,
             analysis,
             refs,
             sidecars,
-            results,
-            creator_portrait_overlay,
+            creator_portrait_overlay=creator_portrait_overlay,
+            portrait_records_out=portrait_composites,
         )
+        if not portrait_composites and args.default_creator_portrait and results:
+            portrait_composites = apply_creator_portrait_composites(
+                args,
+                work_dir,
+                analysis,
+                refs,
+                sidecars,
+                results,
+                creator_portrait_overlay,
+            )
 
     final_manifest = {
         **manifest,
